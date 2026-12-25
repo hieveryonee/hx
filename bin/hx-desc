@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# hx-desc — 给一个 tmux 会话生成一句话简介（默认走本机 Ollama）
+# 简介策略：只生成一次，缓存存在就一直用；--refresh 或 --set 才会改变。
+#   hx-desc <名字> [--refresh]     打印简介（缺失时生成）
+#   hx-desc --gen <名字>           缺失才生成，不打印（后台预热用）
+#   hx-desc --cached <名字>        只读缓存，永不生成
+#   hx-desc --set <名字> <文本>    手动写死（source=manual）
+#   hx-desc --clear <名字>         删掉，下次重新生成
+#   hx-desc --path <名字>          打印该会话的缓存路径
+# 环境：HX_DESC_API / HX_DESC_MODEL / HX_DESC_KEY / HX_DESC_OFF=1
+set -u
+T=${HX_TMUX:-tmux}
+CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/hx/desc
+CACHE_FILE() {
+  local key=${1:-_} safe sum
+  safe=$(printf '%s' "$key" | tr -c 'A-Za-z0-9._-' '_')
+  sum=$(printf '%s' "$key" | cksum | awk '{print $1}')
+  printf '%s/%s_%s' "$CACHE_DIR" "$sum" "$safe"
+}
+read_desc() { [ -f "$1" ] && sed -n '2,$p' "$1"; }
+
+case "${1:-}" in
+  --cached) read_desc "$(CACHE_FILE "${2:-}")"; exit 0 ;;
+  --set)
+    n=${2:-}; t=${3:-}
+    if [ -z "$n" ] || [ -z "$t" ]; then echo "用法: hx-desc --set <名字> <文本>" >&2; exit 2; fi
+    mkdir -p "$CACHE_DIR"
+    f=$(CACHE_FILE "$n"); tmp=$f.$$
+    printf '# source=manual ts=%s\n%s\n' "$(date +%s)" "$t" > "$tmp" && mv -f "$tmp" "$f"
+    echo "已更新 $n 的简介：$t"; exit 0 ;;
+  --clear)
+    rm -f "$(CACHE_FILE "${2:-}")"; echo "已清除 ${2:-} 的简介（下次会重新生成）"; exit 0 ;;
+  --path) printf '%s\n' "$(CACHE_FILE "${2:-}")"; exit 0 ;;
+  --gen) QUIET=1; shift ;;
+esac
+QUIET=${QUIET:-0}
+
+S=${1:-}
+[ -z "$S" ] && { echo "用法: hx-desc <名字> [--refresh] | --gen|--cached|--set|--clear" >&2; exit 2; }
+REFRESH=0; [ "${2:-}" = "--refresh" ] && REFRESH=1
+
+mkdir -p "$CACHE_DIR"
+CACHE=$(CACHE_FILE "$S")
+API=${HX_DESC_API:-http://127.0.0.1:11434/v1}
+
+cmd=$("$T" display -pt "$S" '#{pane_current_command}' 2>/dev/null)
+cwd=$("$T" display -pt "$S" '#{pane_current_path}' 2>/dev/null)
+[ -z "${cmd:-}" ] && exit 1
+
+if [ "$REFRESH" -eq 0 ] && [ -f "$CACHE" ]; then
+  [ "$QUIET" -eq 1 ] && exit 0
+  read_desc "$CACHE"; exit 0
+fi
+
+[ "${HX_DESC_OFF:-0}" = 1 ] && exit 0
+
+txt=$("$T" capture-pane -pt "$S" -S -60 2>/dev/null \
+      | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null | sed 's/[[:space:]]*$//' | grep -v '^$' | tail -40 | cut -c1-200)
+
+payload=$(python3 - "$S" "$cwd" "$cmd" "$txt" <<'PY'
+import json, os, sys
+name, cwd, cmd, txt = sys.argv[1:5]
+model = os.environ.get("HX_DESC_MODEL", "qwen2.5:3b")
+prompt = ("下面是一个 tmux 会话最近的终端内容。请用一到两句中文（40 字内）说清它此刻在做哪件具体的事，"
+          "要求：说出具体动作和对象（改什么功能、写哪份文档、调哪个接口），"
+          "不要笼统词（“运行程序”“操作终端”“等待输入”一律不许），不要句号。\n")
+if model.startswith("r-"):
+    prompt += "示例：给会话选择器加编号接回 / 写项目文档 / 调接口超时重试\n"
+else:
+    prompt += "不要复述会话名、目录、前台程序这些元信息。\n"
+prompt += f"\n会话名：{name}\n目录：{cwd}\n前台程序：{cmd}\n\n---\n{txt}"
+body = {
+    "model": model, "max_tokens": 700, "temperature": 0.2,
+    "messages": [{"role": "system", "content": "只输出一到两句、总共不超过 40 个汉字的中文短语，不解释。"},
+                 {"role": "user", "content": prompt}],
+}
+# r- 前缀兼容本地 router 的手动槽；Ollama /v1 等通用端点不能带 reasoning_effort
+if model.startswith("r-"):
+    body["reasoning_effort"] = "low"
+print(json.dumps(body, ensure_ascii=False))
+PY
+)
+
+desc=$(curl -s --noproxy '127.0.0.1,localhost' --max-time 25 "$API/chat/completions" \
+        -H "Authorization: Bearer ${HX_DESC_KEY:-ollama}" \
+        -H 'Content-Type: application/json' -d "$payload" 2>/dev/null \
+       | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    c = d["choices"][0]["message"].get("content") or ""
+except Exception:
+    c = ""
+print(" ".join(c.split()))' 2>/dev/null)
+
+desc=$(printf '%s' "${desc:-}" | sed 's/^["“”'"'"' ]*//; s/["“”'"'"' ]*$//; s/[。．.]$//')
+desc=${desc:0:90}
+[ -z "$desc" ] && desc="$(basename "${cwd:-?}") 下在跑 $cmd"
+
+tmp=$CACHE.$$; printf '# source=auto ts=%s cmd=%s\n%s\n' "$(date +%s)" "$cmd" "$desc" > "$tmp" && mv -f "$tmp" "$CACHE"
+[ "$QUIET" -eq 1 ] || printf '%s\n' "$desc"

@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# hx-pick — tmux 会话列表 / 选择器
+#   hx-pick                 交互选择
+#   hx-pick --list          交互列表（不是 tty 时自动降级成纯文本）
+#   hx-pick --list --plain  纯文本列表（脚本用）
+#   hx-pick --list --refresh 重新生成所有简介
+#   hx-pick --names | --name N | --rows [--desc] | --preview NAME
+# 键位：Enter 进入 · ↑↓ 选 · 打字筛选 · O 显示简介 · Ctrl-N 新建 · Ctrl-K 关掉 · q 退出
+set -u
+T=${HX_TMUX:-tmux}
+command -v "$T" >/dev/null 2>&1 || { echo "没有 tmux" >&2; exit 1; }
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PWD_NOW=${HX_CWD:-$PWD}
+NEW_ID='＋新建'
+DESC_BIN=${HX_DESC_BIN:-$SELF_DIR/hx-desc}
+TABLE=${HX_TABLE_BIN:-$SELF_DIR/hx-table}
+SELF=$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")
+
+cur_name() {
+  if [ -n "${TMUX:-}" ]; then "$T" display -p '#{session_name}' 2>/dev/null; fi
+}
+
+# 每会话取首 pane，按创建时间升序（编号稳定、只追加不乱跳）
+ordered_rows() {
+  "$T" list-panes -a -F $'#{session_name}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{pane_current_path}\t#{pane_current_command}' 2>/dev/null \
+    | awk -F'\t' '!seen[$1]++' \
+    | sort -t$'\t' -k4,4n -k1,1
+}
+
+rows_tsv() {
+  local with=${1:-0} name att act created path cmd d
+  while IFS=$'\t' read -r name att act created path cmd; do
+    d=''
+    [ "$with" -eq 1 ] && d=$("$DESC_BIN" --cached "$name" 2>/dev/null)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$att" "$act" "$created" "$path" "$cmd" "$d"
+  done < <(ordered_rows)
+}
+
+render() {
+  local with=${1:-0}
+  rows_tsv "$with" \
+    | HX_CUR="$(cur_name)" HX_NEW_ROW="$PWD_NOW" \
+      "$TABLE" $([ "$with" -eq 1 ] && echo --desc)
+}
+
+list_plain() {
+  local with=${1:-1} rows
+  rows=$(rows_tsv "$([ "$with" -eq 1 ] && echo 1 || echo 0)")
+  if [ -z "$rows" ] && [ -z "${HX_ALLOW_EMPTY:-}" ]; then
+    echo "（当前没有会话；敲 hx 建一个）"; return
+  fi
+  "$TABLE" --header
+  printf '%s\n' "$rows" \
+    | HX_CUR="$(cur_name)" HX_NEW_ROW="$PWD_NOW" "$TABLE" --plain
+  echo
+  echo '  状态：你在 = 你现在就在这个会话里，附着 = 另有窗口连着它'
+}
+
+kick_desc() {
+  local refresh=${1:-0} n=0 name
+  [ "${HX_DESC_OFF:-0}" = 1 ] && return 0
+  while IFS=$'\t' read -r name _; do
+    n=$((n + 1)); [ "$n" -gt 12 ] && break
+    [ "$refresh" -eq 0 ] && [ -n "$("$DESC_BIN" --cached "$name" 2>/dev/null)" ] && continue
+    if [ "$refresh" -eq 1 ]; then
+      setsid "$DESC_BIN" --gen "$name" --refresh >/dev/null 2>&1 </dev/null &
+    else
+      setsid "$DESC_BIN" --gen "$name" >/dev/null 2>&1 </dev/null &
+    fi
+  done < <(ordered_rows)
+}
+
+go() {
+  if [ -n "${TMUX:-}" ]; then
+    "$T" switch-client -t "$1" 2>/dev/null || "$T" attach -t "$1"
+  else
+    "$T" attach -t "$1"
+  fi
+}
+
+valid_name() {
+  case "$1" in
+    ''|-*) echo "名字不合法：不能为空或以 - 开头" >&2; return 1 ;;
+    q|quit|exit) echo "“$1”是保留字（等同 hx -q），换个名字" >&2; return 1 ;;
+    *[!0-9]*) return 0 ;;
+    *) echo "会话名不能是纯数字（会和 hx <编号> 撞）" >&2; return 1 ;;
+  esac
+}
+
+new_session() {
+  local name
+  read -rp "新会话名（回车 = $(basename "$PWD_NOW")）: " name || return 0
+  name=${name:-$(basename "$PWD_NOW")}
+  valid_name "$name" || return 1
+  "$T" new-session -d -s "$name" -c "$PWD_NOW" -- "${SHELL:-/bin/bash}" || return 1
+  go "$name"
+}
+
+preview_one() {
+  local name=${1:-}
+  if [ "$name" = "$NEW_ID" ]; then
+    printf '新建一个持久 shell 会话\n工作目录: %s\n' "$PWD_NOW"
+    return 0
+  fi
+  printf '会话 %s\n' "$name"
+  "$DESC_BIN" --cached "$name" 2>/dev/null
+  echo '────────'
+  "$T" capture-pane -pt "$name" 2>/dev/null | tail -n 40
+}
+
+interactive() {
+  kick_desc 0
+  local cols pv hdr out key sel name
+  cols=$(tput cols 2>/dev/null || echo 120)
+  pv=45
+  [ "$cols" -lt 150 ] && pv=35
+  [ "$cols" -lt 120 ] && pv=25
+  while :; do
+    hdr=$("$TABLE" --header)
+    out=$(render 0 | fzf \
+        --delimiter=$'\t' --with-nth=2 --no-sort --ansi --layout=reverse \
+        --gutter=' ' --pointer='>' --prompt='/' --marker='*' \
+        --expect=ctrl-n,ctrl-k \
+        --bind 'q:transform:[[ -z {q} ]] && echo abort || echo "put(q)"' \
+        --bind "O:reload($SELF --rows --desc)" \
+        --bind "o:reload($SELF --rows)" \
+        --header="$hdr"$'\n'"  Enter 进入 · 输入筛选 · O 简介 · Ctrl-N 新建 · Ctrl-K 关掉 · q 退出" \
+        --preview "$SELF --preview {1}" \
+        --preview-window="right:${pv}%:wrap")
+    [ "$?" -ne 0 ] && exit 0
+
+    key=$(printf '%s\n' "$out" | sed -n 1p)
+    sel=$(printf '%s\n' "$out" | sed -n 2p)
+    name=$(printf '%s' "$sel" | cut -f1)
+    [ -z "$name" ] && exit 0
+
+    case "$key" in
+      ctrl-k)
+        [ "$name" = "$NEW_ID" ] && continue
+        "$T" kill-session -t "$name" 2>/dev/null || exit 1
+        rm -f "$("$DESC_BIN" --path "$name" 2>/dev/null)" 2>/dev/null
+        continue ;;
+      ctrl-n) new_session; exit $? ;;
+      *)
+        if [ "$name" = "$NEW_ID" ]; then new_session; exit $?; fi
+        go "$name"; exit $? ;;
+    esac
+  done
+}
+
+usage() {
+  sed -n '2,9p' "$SELF" | sed 's/^# \{0,1\}//'
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+
+PLAIN=0; REFRESH=0; NO_DESC=0
+if [ "${1:-}" = "--list" ]; then
+  shift
+  for a in "$@"; do
+    case "$a" in
+      -r|--refresh) REFRESH=1 ;;
+      --no-desc) NO_DESC=1 ;;
+      --plain) PLAIN=1 ;;
+    esac
+  done
+  if [ "$PLAIN" -eq 1 ] || [ ! -t 0 ] || [ ! -t 1 ]; then
+    kick_desc "$REFRESH"
+    [ "$NO_DESC" -eq 1 ] && list_plain 0 || list_plain 1
+    exit 0
+  fi
+  interactive
+  exit $?
+fi
+
+case "${1:-}" in
+  --rows) render "$([ "${2:-}" = "--desc" ] && echo 1 || echo 0)" | sed 's/[[:space:]]*$//'; exit 0 ;;
+  --plain) list_plain "$([ "${2:-}" = "--no-desc" ] && echo 0 || echo 1)"; exit 0 ;;
+  --preview) preview_one "${2:-}"; exit 0 ;;
+  --names) ordered_rows | cut -f1; exit 0 ;;
+  --name)
+    case "${2:-}" in ''|0|*[!0-9]*) exit 1 ;; esac
+    ordered_rows | cut -f1 | sed -n "${2}p" | grep -q . || exit 1
+    ordered_rows | cut -f1 | sed -n "${2}p"; exit 0 ;;
+  --desc-path) "$DESC_BIN" --path "${2:-}"; exit 0 ;;
+esac
+
+# 没 fzf 就降级成纯文本 + 输编号
+if ! command -v fzf >/dev/null 2>&1; then
+  kick_desc 0
+  list_plain 1
+  read -rp "选编号（q 退出）: " n || exit 0
+  case "${n:-q}" in q|Q|quit|exit) exit 0 ;; esac
+  name=$("$SELF" --name "${n:-1}" 2>/dev/null)
+  if [ -n "${name:-}" ]; then go "$name"; else new_session; fi
+  exit $?
+fi
+
+interactive

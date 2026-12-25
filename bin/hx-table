@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""hx-table — 把会话数据渲染成对齐的表格（宽度按 East Asian Width：中文=2、窄符号=1）。
+
+stdin: 每行 7 个制表符字段 name, attached, activity(epoch), created, path, cmd, desc(可空)
+参数:  --header   只打印表头（标题 + 分隔线）
+       --desc     行尾追加 · 简介
+       --plain    两行式（简介另起一行，缩进对齐名字列）
+环境:  HX_CUR     当前所在会话名（决定「状态」列）
+       HX_NEW_ROW 给了就追加一行「新建会话」，取该目录
+"""
+import os
+import sys
+import time
+import unicodedata
+
+
+def w(s: str) -> int:
+    # W/F（汉字、全角标点）= 2；A（◀ ● ─ 等窄符号）= 1，与主流终端一致
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
+
+
+def pad(s: str, n: int, right: bool = False) -> str:
+    d = w(s)
+    if d >= n:
+        return s
+    fill = " " * (n - d)
+    return fill + s if right else s + fill
+
+
+def idle(epoch: str) -> str:
+    try:
+        s = int(time.time() - float(epoch or 0))
+    except ValueError:
+        return "?"
+    if s < 60:
+        return "刚刚"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def short_dir(d: str, limit: int = 30) -> str:
+    home = os.path.expanduser("~")
+    if d.startswith(home):
+        d = "~" + d[len(home):]
+    if w(d) <= limit:
+        return d
+    parts = d.split("/")
+    tail = "/".join(parts[-2:])
+    return ("…/" + tail) if len(parts) > 2 else tail
+
+
+COLS = [("序号", 4, True), ("状态", 4, False), ("名字", 12, False),
+        ("目录", 30, False), ("程序", 7, False), ("空闲", 5, False)]
+SEP = " | "
+NEW_ID = "＋新建"
+
+
+def clip(s: str, n: int) -> str:
+    """按显示宽度裁到 n 列；超出部分用 … 收尾（列宽恒定，不会顶歪后面的列）"""
+    if w(s) <= n:
+        return s
+    out, acc = "", 0
+    for ch in s:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if acc + cw > n - 1:
+            break
+        out += ch
+        acc += cw
+    return out + "…"
+
+
+def line_of(vals) -> str:
+    return " " + SEP.join(pad(clip(v, n), n, right=r) for v, (_, n, r) in zip(vals, COLS)).rstrip()
+
+
+def main() -> int:
+    args = set(sys.argv[1:])
+    cur = os.environ.get("HX_CUR", "")
+
+    if "--header" in args:
+        print(line_of([c[0] for c in COLS]))
+        print((" " + SEP.join(pad("", n, right=True) if i == 0 else "─" * n
+                              for i, (_, n, _r) in enumerate(COLS))).rstrip())
+        return 0
+
+    out = []
+    i = 0
+    for raw in sys.stdin:
+        raw = raw.rstrip("\n")
+        if not raw.strip():
+            continue
+        name, att, act, _created, path, cmd, desc = (raw.split("\t") + [""] * 7)[:7]
+        i += 1
+        status = "你在" if name == cur else ("附着" if att not in ("", "0") else "")
+        vals = [str(i), status, name, short_dir(path or "?"), os.path.basename(cmd or "?"), idle(act)]
+        out.append((name, line_of(vals), desc.strip()))
+
+    newdir = os.environ.get("HX_NEW_ROW")
+    if newdir:
+        out.append((NEW_ID, line_of(["", "＋", "新建会话", short_dir(newdir), "shell", ""]), ""))
+
+    plain = "--plain" in args
+    for name, line, desc in out:
+        if plain:
+            print(line)
+            if desc:
+                indent = 1 + COLS[0][1] + len(SEP) + COLS[1][1] + len(SEP)
+                print(" " * indent + desc)
+        else:
+            suffix = f"  · {desc}" if ("--desc" in args and desc) else ""
+            print(f"{name}\t{line}{suffix}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

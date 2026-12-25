@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# hx-desc-ollama — 显式让会话简介走本机 Ollama（默认模型 qwen2.5:3b）
+# 用法：HX_DESC_BIN=$HOME/.local/bin/hx-desc-ollama hx -l
+# 换模型：HX_DESC_LOCAL_MODEL=qwen2.5:1.5b
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export HX_DESC_API="${HX_DESC_LOCAL_API:-http://127.0.0.1:11434/v1}"
+export HX_DESC_MODEL="${HX_DESC_LOCAL_MODEL:-qwen2.5:3b}"
+exec "$HERE/hx-desc" "$@"
